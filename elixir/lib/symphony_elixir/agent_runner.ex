@@ -128,28 +128,47 @@ defmodule SymphonyElixir.AgentRunner do
                     |> Map.put("assignment_termination", "forced_termination")
                     |> Map.put("error_reason", "#{kind}: #{inspect(reason)}")
 
-                  export_trusted_outcome(resolved_spec_dir, workspace, outcome, opts)
-                  run_and_record_after_run(resolved_spec_dir, workspace, issue, worker_host, outcome, opts)
+                  if export_trusted_outcome(resolved_spec_dir, workspace, outcome, opts) == :ok do
+                    run_and_record_after_run(resolved_spec_dir, workspace, issue, worker_host, outcome, opts)
+                  end
+
                   :erlang.raise(kind, reason, __STACKTRACE__)
               end
 
-            # Export host-owned trusted worker outcome BEFORE after_run executes (MC-01, F05, F08)
-            export_trusted_outcome(resolved_spec_dir, workspace, final_outcome, opts)
+            # Export host-owned trusted worker outcome BEFORE after_run executes (MC-01, F05, F08, C02-SYM-01)
+            case export_trusted_outcome(resolved_spec_dir, workspace, final_outcome, opts) do
+              :ok ->
+                # Run after_run and durably capture hook outcome/failures (F23, C02-SYM-01)
+                after_run_res =
+                  run_and_record_after_run(resolved_spec_dir, workspace, issue, worker_host, final_outcome, opts)
 
-            # Run after_run and durably capture hook outcome/failures (F23)
-            after_run_res =
-              run_and_record_after_run(resolved_spec_dir, workspace, issue, worker_host, final_outcome, opts)
+                case {run_result, after_run_res} do
+                  {_, {:error, {:after_run_outcome_persistence_failed, _, _} = persist_err}} ->
+                    case run_result do
+                      {:error, run_err} -> {:error, {run_err, persist_err}}
+                      _ -> {:error, persist_err}
+                    end
 
-            case {run_result, after_run_res} do
-              {:ok, {:error, hook_reason}} ->
-                if strict_after_run?(opts) do
-                  {:error, {:after_run_failed, hook_reason}}
-                else
-                  :ok
+                  {:ok, {:error, hook_reason}} ->
+                    if strict_after_run?(opts) do
+                      {:error, {:after_run_failed, hook_reason}}
+                    else
+                      :ok
+                    end
+
+                  {other, _} ->
+                    other
                 end
 
-              {other, _} ->
-                other
+              {:error, persist_reason} ->
+                Logger.error(
+                  "Skipping after_run for #{issue_context(issue)} because mandatory trusted outcome persistence failed: #{inspect(persist_reason)}"
+                )
+
+                case run_result do
+                  {:error, run_err} -> {:error, {run_err, persist_reason}}
+                  _ -> {:error, persist_reason}
+                end
             end
         end
 
@@ -170,38 +189,56 @@ defmodule SymphonyElixir.AgentRunner do
 
       {:error, reason} ->
         Logger.error("Failed to persist trusted symphony outcome: #{inspect(reason)}")
-        :ok
+        {:error, {:trusted_outcome_persistence_failed, reason}}
     end
   end
 
   defp run_and_record_after_run(host_spec_dir, workspace, issue, worker_host, outcome, opts) do
-    hook_result = Workspace.run_after_run_hook_detailed(workspace, issue, worker_host)
+    issue_id = Map.get(outcome, "issue_identifier")
+    attempt_id = Map.get(outcome, "attempt_id")
+    run_id = Map.get(outcome, "run_id")
 
-    case hook_result do
-      :ok ->
+    hook_result =
+      if is_binary(host_spec_dir) and TrustedOutcome.publication_completed?(host_spec_dir, issue_id, attempt_id) do
+        Logger.info("Skipping after_run for #{issue_context(issue)} attempt_id=#{attempt_id}: verified publication_receipt already exists")
         :ok
+      else
+        res = Workspace.run_after_run_hook_detailed(workspace, issue, worker_host)
 
-      {:error, reason} ->
-        Logger.warning("after_run hook failed for #{issue_context(issue)}: #{inspect(reason)}")
-    end
+        case res do
+          :ok ->
+            :ok
+
+          {:error, reason} ->
+            Logger.warning("after_run hook failed for #{issue_context(issue)}: #{inspect(reason)}")
+        end
+
+        res
+      end
 
     if is_binary(host_spec_dir) do
       case TrustedOutcome.write_after_run_outcome(
              host_spec_dir,
              workspace,
-             Map.get(outcome, "issue_identifier"),
-             Map.get(outcome, "attempt_id"),
-             Map.get(outcome, "run_id"),
+             issue_id,
+             attempt_id,
+             run_id,
              hook_result,
              opts
            ) do
-        {:ok, _path} -> :ok
-        :disabled -> :ok
-        {:error, err} -> Logger.error("Failed to persist after_run outcome: #{inspect(err)}")
-      end
-    end
+        {:ok, _path} ->
+          hook_result
 
-    hook_result
+        :disabled ->
+          hook_result
+
+        {:error, err} ->
+          Logger.error("Failed to persist after_run outcome: #{inspect(err)}")
+          {:error, {:after_run_outcome_persistence_failed, err, hook_result}}
+      end
+    else
+      hook_result
+    end
   end
 
   defp strict_after_run?(opts) do

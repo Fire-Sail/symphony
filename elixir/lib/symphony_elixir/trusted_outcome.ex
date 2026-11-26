@@ -144,9 +144,7 @@ defmodule SymphonyElixir.TrustedOutcome do
     if not MapSet.member?(@valid_terminations, termination) do
       {:error, {:invalid_assignment_termination, termination}}
     else
-      with :ok <- validate_host_dir_safety(host_spec_dir, workspace),
-           :ok <- File.mkdir_p(host_spec_dir),
-           _ <- File.chmod(host_spec_dir, 0o700) do
+      with :ok <- ensure_host_spec_dir(host_spec_dir, workspace) do
         issue_id = to_string(Map.get(payload, "issue_identifier") || "unknown")
         attempt_id = safe_segment(to_string(Map.get(payload, "attempt_id") || "unknown"))
 
@@ -193,9 +191,7 @@ defmodule SymphonyElixir.TrustedOutcome do
       "recorded_at" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
     }
 
-    with :ok <- validate_host_dir_safety(host_spec_dir, workspace),
-         :ok <- File.mkdir_p(host_spec_dir),
-         _ <- File.chmod(host_spec_dir, 0o700) do
+    with :ok <- ensure_host_spec_dir(host_spec_dir, workspace) do
       safe_att = safe_segment(attempt_id)
       attempt_file = Path.join(host_spec_dir, "#{issue_identifier}.#{safe_att}.after_run_outcome.json")
       latest_file = Path.join(host_spec_dir, "#{issue_identifier}.after_run_outcome.latest.json")
@@ -225,6 +221,39 @@ defmodule SymphonyElixir.TrustedOutcome do
       decoded
     else
       _ -> nil
+    end
+  end
+
+  @doc """
+  Returns true when an attempt-scoped `publication_receipt.json` already
+  records a verified completed publication, preventing duplicate replay.
+  """
+  @spec publication_completed?(Path.t() | nil, String.t() | nil, String.t() | nil) :: boolean()
+  def publication_completed?(host_spec_dir, issue_identifier, attempt_id)
+      when is_binary(host_spec_dir) and is_binary(issue_identifier) and is_binary(attempt_id) do
+    safe_att = safe_segment(attempt_id)
+    receipt_path = Path.join(host_spec_dir, "#{issue_identifier}.#{safe_att}.publication_receipt.json")
+
+    with false <- symlink?(receipt_path),
+         {:ok, raw} <- File.read(receipt_path),
+         {:ok, %{"status" => "verified"}} <- Jason.decode(raw) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  def publication_completed?(_, _, _), do: false
+
+  defp ensure_host_spec_dir(host_spec_dir, workspace) do
+    with :ok <- validate_host_dir_safety(host_spec_dir, workspace) do
+      if File.dir?(host_spec_dir) do
+        :ok
+      else
+        with :ok <- File.mkdir_p(host_spec_dir) do
+          File.chmod(host_spec_dir, 0o700)
+        end
+      end
     end
   end
 
@@ -263,13 +292,18 @@ defmodule SymphonyElixir.TrustedOutcome do
             :file.close(fd)
           end
 
-          case File.rename(tmp_path, target_path) do
-            :ok ->
-              :ok
+          if symlink?(target_path) do
+            File.rm(tmp_path)
+            {:error, {:unsafe_target_symlink, target_path}}
+          else
+            case File.rename(tmp_path, target_path) do
+              :ok ->
+                sync_dir(dir)
 
-            {:error, reason} ->
-              File.rm(tmp_path)
-              {:error, reason}
+              {:error, reason} ->
+                File.rm(tmp_path)
+                {:error, reason}
+            end
           end
 
         {:error, reason} ->
@@ -279,6 +313,20 @@ defmodule SymphonyElixir.TrustedOutcome do
       err ->
         File.rm(tmp_path)
         {:error, err}
+    end
+  end
+
+  defp sync_dir(dir) do
+    case :file.open(String.to_charlist(dir), [:read, :directory]) do
+      {:ok, fd} ->
+        try do
+          :file.sync(fd)
+        after
+          :file.close(fd)
+        end
+
+      {:error, reason} ->
+        {:error, {:dir_sync_open_failed, reason}}
     end
   end
 

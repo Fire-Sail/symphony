@@ -23,7 +23,10 @@ defmodule SymphonyElixir.TrustedOutcomeTest do
       end
     end
 
-    def stop_session(_session), do: :ok
+    def stop_session(_session) do
+      Process.put(:fake_stop_session_called, true)
+      :ok
+    end
   end
 
   setup do
@@ -38,6 +41,7 @@ defmodule SymphonyElixir.TrustedOutcomeTest do
       Process.delete(:fake_start_session)
       Process.delete(:fake_run_turn)
       Process.delete(:fake_turn_count)
+      Process.delete(:fake_stop_session_called)
       File.rm_rf(tmp)
     end)
 
@@ -291,5 +295,104 @@ defmodule SymphonyElixir.TrustedOutcomeTest do
              TrustedOutcome.resolve_host_spec_dir(ws, host_spec_dir: Path.join(ws, ".firesail"))
     assert {:error, {:unsafe_host_spec_dir_drvfs, _}} =
              TrustedOutcome.resolve_host_spec_dir(ws, host_spec_dir: "/mnt/c/temp/specs")
+  end
+
+  test "C02-SYM-01: mandatory outcome persistence failure propagates, skips after_run, and preserves session cleanup", %{
+    tmp: tmp,
+    ws_root: ws_root
+  } do
+    ro_spec_dir = Path.join(tmp, "ro_specs")
+    File.mkdir_p!(ro_spec_dir)
+    File.chmod!(ro_spec_dir, 0o500)
+    on_exit(fn -> File.chmod(ro_spec_dir, 0o700) end)
+
+    after_run_marker = Path.join(tmp, "after_run_must_not_execute")
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      workspace_root: ws_root,
+      tracker_required_labels: ["codex-ready"],
+      max_turns: 2,
+      hook_after_run: "touch #{after_run_marker}"
+    )
+
+    assert_raise RuntimeError, ~r/trusted_outcome_persistence_failed/, fn ->
+      AgentRunner.run(base_issue(), nil,
+        app_server_module: FakeAppServer,
+        issue_state_fetcher: fn _ -> {:ok, [base_issue()]} end,
+        host_spec_dir: ro_spec_dir,
+        attempt_id: "att-ro",
+        run_id: "run-ro",
+        max_turns: 1,
+        strict_after_run: true
+      )
+    end
+
+    assert Process.get(:fake_stop_session_called) == true
+    refute File.exists?(after_run_marker)
+  end
+
+  test "C02-SYM-01: after_run evidence persistence failure propagates without false success even with strict_after_run false", %{
+    tmp: tmp,
+    ws_root: ws_root,
+    host_spec_dir: host_spec_dir
+  } do
+    # Point after_run_outcome target at a symlink so atomic_write_json_0600 fails closed AFTER after_run succeeds
+    outside_target = Path.join(tmp, "outside_after_run.json")
+    File.write!(outside_target, "{}")
+    symlink_target = Path.join(host_spec_dir, "FIR-64.att-arp.after_run_outcome.json")
+    File.ln_s!(outside_target, symlink_target)
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      workspace_root: ws_root,
+      tracker_required_labels: ["codex-ready"],
+      max_turns: 2,
+      hook_after_run: "true"
+    )
+
+    assert_raise RuntimeError, ~r/after_run_outcome_persistence_failed/, fn ->
+      AgentRunner.run(base_issue(), nil,
+        app_server_module: FakeAppServer,
+        issue_state_fetcher: fn _ -> {:ok, [base_issue()]} end,
+        host_spec_dir: host_spec_dir,
+        attempt_id: "att-arp",
+        run_id: "run-arp",
+        max_turns: 1,
+        strict_after_run: false
+      )
+    end
+  end
+
+  test "C02-SYM-01: completed verified publication_receipt prevents after_run publication replay", %{
+    tmp: tmp,
+    ws_root: ws_root,
+    host_spec_dir: host_spec_dir
+  } do
+    receipt_path = Path.join(host_spec_dir, "FIR-64.att-done.publication_receipt.json")
+    File.write!(receipt_path, Jason.encode!(%{"issue" => "FIR-64", "attempt_id" => "att-done", "status" => "verified"}))
+    File.chmod!(receipt_path, 0o600)
+
+    replay_marker = Path.join(tmp, "after_run_replayed")
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      workspace_root: ws_root,
+      tracker_required_labels: ["codex-ready"],
+      max_turns: 2,
+      hook_after_run: "touch #{replay_marker}"
+    )
+
+    assert :ok =
+             AgentRunner.run(base_issue(), nil,
+               app_server_module: FakeAppServer,
+               issue_state_fetcher: fn _ -> {:ok, [base_issue()]} end,
+               host_spec_dir: host_spec_dir,
+               attempt_id: "att-done",
+               run_id: "run-done",
+               max_turns: 1,
+               strict_after_run: true
+             )
+
+    refute File.exists?(replay_marker)
+    after_run = Path.join(host_spec_dir, "FIR-64.att-done.after_run_outcome.json") |> File.read!() |> Jason.decode!()
+    assert after_run["status"] == "ok"
   end
 end
